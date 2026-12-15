@@ -4,9 +4,20 @@
 const fs = require("fs"), path = require("path"), os = require("os");
 const { spawn } = require("child_process");
 
-// Tarifs ($/M tokens) : hypothèse, à ajuster. Sur abonnement, lis-les comme des PARTS de consommation.
-const PRICES = { opus: [5, 25], sonnet: [3, 15], haiku: [1, 5] };
-const CW = 1.25, CR = 0.1;
+// Tarifs ($/M tokens) par version de modèle : https://platform.claude.com/docs/en/about-claude/pricing (page sans date, consultée le 15/12/2026). Sur abonnement, lis-les comme des PARTS de consommation.
+// Ligne : [préfixe du nom de modèle, entrée, sortie, lecture de cache (× entrée), palier au-delà de 100k tokens : [entrée, sortie] ou null].
+// Le premier préfixe qui correspond gagne : les versions précises sont donc listées avant les génériques.
+const PRICES = [
+  ["fable-5-2", 8, 40, 0.025, null], ["fable-5-1", 10, 50, 0.025, null], ["fable-5", 10, 50, 0.1, null],
+  ["opus-5-5", 4, 20, 0.05, null], ["opus-5", 5, 25, 0.1, null], ["opus-4-8", 5, 25, 0.1, null],
+  ["opus-4-7", 5, 25, 0.1, null], ["opus-4-6", 5, 25, 0.1, null], ["opus-4-5", 5, 25, 0.1, null],
+  ["sonnet-5-5", 2, 10, 0.05, null], ["sonnet-5", 2, 10, 0.1, null], ["sonnet-4-6", 3, 15, 0.1, null],
+  ["haiku-5-5", 0.1, 0.5, 0.1, [0.5, 2.5]], ["haiku-4-5", 1, 5, 0.1, null],
+];
+// Cible des économies estimées pour chaque famille : sa version courante.
+const TARGET_MODEL = { haiku: "haiku-5-5", sonnet: "sonnet-5-5" };
+// Écriture de cache 5 min = 1,25 × entrée, pour tous les modèles de la table.
+const CW = 1.25;
 const CTX_WARN = 100000, CTX_HIGH = 150000, BIG = 20000;
 const EDIT = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const READ = new Set(["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch"]);
@@ -17,15 +28,21 @@ const GIT = /\b(commit|push|pull request|pr|git (status|log|diff))\b/i;
 const LABEL = { "question courte": "questions courtes", exploration: "recherches dans le code",
   "git/commande": "commandes git", "petite correction": "petites corrections", moyenne: "tâches moyennes", complexe: "tâches complexes", "suite de conversation": "suites de conversation" };
 const TARGET = { "question courte": "haiku", exploration: "haiku", "git/commande": "haiku", "petite correction": "haiku", moyenne: "sonnet", complexe: null, "suite de conversation": null };
-const RANK = { haiku: 0, sonnet: 1, opus: 2 };
+const RANK = { haiku: 0, sonnet: 1, opus: 2, fable: 3 };
 
 const VERSION = (() => { try { return require("./package.json").version; } catch { return "dev"; } })();
 if (process.argv.includes("--version")) { console.log(VERSION); process.exit(0); }
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 ? process.argv[i + 1] : d; };
 const DAYS_ARG = arg("--days", null);
 const MAX_DAYS = DAYS_ARG ? Number(DAYS_ARG) : 30;
-const family = (m) => ["opus", "sonnet", "haiku"].find((f) => (m || "").toLowerCase().includes(f));
-const cost = (fam, u, as) => { const [pi, po] = PRICES[as || fam]; return (u.in * pi + u.out * po + u.cw * pi * CW + u.cr * pi * CR) / 1e6; };
+const family = (m) => ["opus", "sonnet", "haiku", "fable"].find((f) => (m || "").toLowerCase().includes(f));
+// Tarif d'un modèle. Le palier (prompt > 100k) dépend de la taille du prompt de la requête, donc de `ctx`.
+const priceOf = (model, ctx) => {
+  const row = PRICES.find(([k]) => (model || "").includes(k)); if (!row) return null;
+  const [, i, o, r, big] = row;
+  return big && ctx > 100000 ? { i: big[0], o: big[1], r } : { i, o, r };
+};
+const cost = (p, u) => (u.in * p.i + u.out * p.o + u.cw * p.i * CW + u.cr * p.i * p.r) / 1e6;
 const textOf = (c) => typeof c === "string" ? c : (c || []).filter((b) => b && b.type === "text").map((b) => b.text || "").join("\n");
 
 function walk(dir, out = []) {
@@ -155,18 +172,22 @@ function buildTurns(sessions) {
   }
   const out = [];
   for (const t of turns) {
-    const agg = { in: 0, out: 0, cw: 0, cr: 0 }; let total = 0, peak = 0, ex100 = 0, ex150 = 0; const fams = {};
+    const agg = { in: 0, out: 0, cw: 0, cr: 0 }; let total = 0, peak = 0, ex100 = 0, ex150 = 0, crCost = 0; const fams = {};
+    // Coût du tour si chaque requête était passée à la cible (haiku, sonnet) : sert à estimer les économies.
+    const alt = { haiku: 0, sonnet: 0 };
     for (const m of t.msgs.values()) {
-      const f = family(m.model); if (!f) continue;
-      const c = cost(f, m); total += c; fams[f] = (fams[f] || 0) + c;
+      const f = family(m.model), ctx = m.in + m.cw + m.cr, p = priceOf(m.model, ctx); if (!f || !p) continue;
+      const c = cost(p, m); total += c; fams[f] = (fams[f] || 0) + c;
       for (const k of Object.keys(agg)) agg[k] += m[k];
-      const ctx = m.in + m.cw + m.cr; peak = Math.max(peak, ctx);
-      const unit = PRICES[f][0] * CR / 1e6;   // l'excès est supposé relu depuis le cache
+      peak = Math.max(peak, ctx);
+      const unit = p.i * p.r / 1e6;   // l'excès est supposé relu depuis le cache
       ex100 += Math.max(0, ctx - 100000) * unit; ex150 += Math.max(0, ctx - 150000) * unit;
+      crCost += m.cr * p.i * p.r / 1e6;
+      for (const g in alt) alt[g] += cost(priceOf(TARGET_MODEL[g], ctx), m);
     }
     const main = Object.keys(fams).sort((a, b) => fams[b] - fams[a])[0];
     if (!main) continue;
-    Object.assign(t, { usage: agg, cost: total, peak, main, fams, ex100, ex150 });
+    Object.assign(t, { usage: agg, cost: total, peak, main, fams, ex100, ex150, crCost, alt });
     out.push(t);
   }
   return { turns: out, clears };
@@ -191,7 +212,7 @@ function analyse(turns, clears) {
   for (const t of turns) {
     t.kind = classify(t); const tgt = TARGET[t.kind];
     if (tgt && RANK[t.main] > RANK[tgt]) {
-      const s = t.cost - cost(t.main, t.usage, tgt); save += s;
+      const s = t.cost - t.alt[tgt]; save += s;
       const k = `${t.kind}|${t.main}|${tgt}`; fit[k] = fit[k] || { n: 0, save: 0, kind: t.kind, from: t.main, to: tgt };
       fit[k].n++; fit[k].save += s; if (t.prompt.replace(/\[contenu collé\]|\(message sans texte\)/g, "").trim().length > 3) examples.push({ s, t });
     }
@@ -199,7 +220,7 @@ function analyse(turns, clears) {
   let afterLo = 0, afterHi = 0, exSum = 0;
   for (const t of turns) {
     const tgt = TARGET[t.kind];
-    const ratio = tgt && RANK[t.main] > RANK[tgt] && t.cost > 0 ? cost(t.main, t.usage, tgt) / t.cost : 1;
+    const ratio = tgt && RANK[t.main] > RANK[tgt] && t.cost > 0 ? t.alt[tgt] / t.cost : 1;
     afterLo += Math.max(0, t.cost - t.ex150) * ratio;   // prudent : conversation plafonnée à 150k
     afterHi += Math.max(0, t.cost - t.ex100) * ratio;   // standard : plafonnée à 100k
     exSum += t.ex100;
@@ -207,7 +228,7 @@ function analyse(turns, clears) {
   const proj = { lo: 1 - afterLo / total, hi: 1 - afterHi / total, ctx: exSum / total };
   const longTurns = turns.filter((t) => t.peak >= CTX_WARN);
   const ctxCost = longTurns.reduce((s, t) => s + t.cost, 0);
-  const crShare = turns.reduce((s, t) => s + t.usage.cr * PRICES[t.main][0] * CR / 1e6, 0) / total;
+  const crShare = turns.reduce((s, t) => s + t.crCost, 0) / total;
   const bySess = {}; turns.forEach((t) => (bySess[t.sid] = bySess[t.sid] || []).push(t));
   const marathons = Object.entries(bySess).filter(([sid, ts]) => ts.length >= 25 && !clears[sid] && Math.max(...ts.map((x) => x.peak)) >= CTX_HIGH);
   const reread = [], repeat = [], big = {};
@@ -230,7 +251,7 @@ const pct = (x) => Math.round(x * 100);
 function view(a, n, days) {
   const savePct = pct(a.save / a.total);
   const models = Object.entries(a.byModel).sort((x, y) => y[1] - x[1])
-    .map(([f, c]) => `<div class="bar"><span>${f}</span><i style="width:${Math.max(2, pct(c / a.total))}%"></i><b>${pct(c / a.total)} %</b></div>`).join("");
+    .map(([f, c]) => `<div class="bar"><span>${f}</span><i style="width:${(100 * c / a.total).toFixed(1)}%"></i><b>${pct(c / a.total)} %</b></div>`).join("");
   const fitRows = a.fit.filter((f) => f.save / a.total >= 0.01).map((f) => `<li><b>${f.n}</b> ${f.n > 1 ? LABEL[f.kind] : LABEL[f.kind].replace(/s$/, "").replace("questions courtes", "question courte")} ${f.n > 1 ? "faites" : "faite"} avec <b>${f.from}</b> : <b>${f.to}</b> aurait probablement suffi <em>(−${pct(f.save / a.total)} %)</em></li>`).join("");
   const ex = a.examples.map((x) => `<li>« ${esc(x.t.prompt.slice(0, 90).replace(/\n/g, " "))} » <em>${x.t.main} → ${x.t.target || TARGET[x.t.kind]}</em></li>`).join("");
   const ctxItems = [];
