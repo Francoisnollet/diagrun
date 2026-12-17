@@ -62,7 +62,7 @@ npx diagrun@latest
 
 La première fois, npx te demande de confirmer l'installation temporaire : réponds `y`. Ensuite, ton navigateur s'ouvre sur le rapport. Il est aussi enregistré dans `~/.diagrun/rapport.html` (sous Windows : `C:\Users\<toi>\.diagrun\rapport.html`).
 
-Le rapport s'ouvre sur les **7 derniers jours**, avec deux boutons en haut, **7 jours** et **30 jours**, pour passer de l'un à l'autre sans relancer.
+Le rapport s'ouvre sur les **7 derniers jours**, avec des boutons en haut, **1 heure**, **7 jours** et **30 jours**, pour passer de l'un à l'autre sans relancer. Le menu **Projet** (à droite des boutons) n'affiche qu'un seul projet, ceux qui pèsent le plus. Tout est calculé à l'avance dans le fichier : aucun serveur n'est lancé.
 
 Pour une seule période de ton choix (par exemple 14 jours), ajoute l'option `--days` : le rapport n'aura alors pas de boutons.
 
